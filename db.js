@@ -2,7 +2,7 @@
 // IndexedDB conserve les données après fermeture de l'app et redémarrage de l'iPhone.
 
 const DB_NAME = 'forge-db';
-const DB_VERSION = 2; // v2 : ajout de la nutrition (foods, logs)
+const DB_VERSION = 3; // v2 : nutrition (foods, logs) · v3 : repas favoris
 let dbPromise = null;
 
 function open() {
@@ -21,6 +21,7 @@ function open() {
       }
       if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv', { keyPath: 'key' });
       if (!db.objectStoreNames.contains('foods')) db.createObjectStore('foods', { keyPath: 'id' });
+      if (!db.objectStoreNames.contains('favorites')) db.createObjectStore('favorites', { keyPath: 'id' });
       if (!db.objectStoreNames.contains('logs')) {
         const l = db.createObjectStore('logs', { keyPath: 'id' });
         l.createIndex('date', 'date');

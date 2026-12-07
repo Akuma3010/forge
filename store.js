@@ -8,7 +8,7 @@
 
 import * as db from './db.js';
 import { uid, nowISO, toDateInput } from './util.js';
-import { BASE_BY_ID, normalize } from './foods.js';
+import { BASE_BY_ID, baseNorm as normalize } from './foods.js';
 import { SEED_PROGRAMS, PROGRAM_COLORS } from './seed.js';
 
 export const SCHEMA_VERSION = 1;
@@ -19,6 +19,7 @@ export const data = {
   sessions: new Map(),
   foods: new Map(),
   logs: new Map(),
+  favorites: new Map(),
   profile: {},
   goals: {},
   meta: {},
@@ -32,6 +33,10 @@ export const DEFAULT_GOALS = {
   carbsPerKg: 5,
   fatPerKg: 1,
   basis: 'current', // 'current' = poids actuel, 'target' = poids cible
+  macroMode: 'perkg', // 'perkg' = g par kg de poids, 'grams' = grammes fixes
+  proteinG: null, carbsG: null, fatG: null,
+  kcalMode: 'auto', // 'auto' = calculées depuis les macros, 'manual' = fixées à la main
+  kcalManual: null,
 };
 
 const alive = o => o && !o.deletedAt;
@@ -50,10 +55,11 @@ function stamp(o) {
 }
 
 export async function init() {
-  const [ex, pr, se, kv, fo, lo] = await Promise.all([
+  const [ex, pr, se, kv, fo, lo, fa] = await Promise.all([
     db.getAll('exercises'), db.getAll('programs'), db.getAll('sessions'), db.getAll('kv'),
-    db.getAll('foods'), db.getAll('logs'),
+    db.getAll('foods'), db.getAll('logs'), db.getAll('favorites'),
   ]);
+  fa.forEach(f => data.favorites.set(f.id, f));
   fo.forEach(f => data.foods.set(f.id, f));
   lo.forEach(l => data.logs.set(l.id, l));
   ex.forEach(e => data.exercises.set(e.id, e));
@@ -225,6 +231,23 @@ export async function deleteLog(id) {
   await saveLog(l);
 }
 
+// Repas favoris : une liste d'aliments avec leurs quantités, ajoutée en une touche
+export const favorites = () => [...data.favorites.values()].filter(alive).sort((a, b) => a.name.localeCompare(b.name, 'fr'));
+export async function saveFavorite(f) {
+  if (!f.id) f.id = uid();
+  stamp(f);
+  data.favorites.set(f.id, f);
+  await db.put('favorites', f);
+  touched('favorites', f.id);
+  return f;
+}
+export async function deleteFavorite(id) {
+  const f = data.favorites.get(id);
+  if (!f) return;
+  f.deletedAt = nowISO();
+  await saveFavorite(f);
+}
+
 // Pesées : une par jour maximum (la dernière saisie du jour remplace la précédente)
 export async function addWeight(value, date = nowISO()) {
   const p = { ...data.profile };
@@ -251,6 +274,7 @@ export function exportAll() {
     sessions: [...data.sessions.values()],
     foods: [...data.foods.values()],
     logs: [...data.logs.values()],
+    favorites: [...data.favorites.values()],
     profile: data.profile,
     nutrition: data.goals,
   };
@@ -266,6 +290,7 @@ export async function importAll(json) {
     ['sessions', data.sessions, json.sessions || []],
     ['foods', data.foods, json.foods || []],
     ['logs', data.logs, json.logs || []],
+    ['favorites', data.favorites, json.favorites || []],
   ];
   for (const [name, map, list] of groups) {
     const toPut = [];
@@ -293,7 +318,7 @@ export async function importAll(json) {
 }
 
 // ---------- Accès pour la synchronisation
-export const COLLECTIONS = ['exercises', 'programs', 'sessions', 'foods', 'logs'];
+export const COLLECTIONS = ['exercises', 'programs', 'sessions', 'foods', 'logs', 'favorites'];
 const KV_KEYS = { profile: 'profile', nutrition: 'goals' };
 
 export function getRecord(kind, id) {
@@ -337,7 +362,7 @@ export async function applyRemote(rows) {
 }
 
 // Appareil "vierge" : aucune séance, aucun repas, aucun aliment perso
-export const isLocalEmpty = () => !data.sessions.size && !data.logs.size && !data.foods.size;
+export const isLocalEmpty = () => !data.sessions.size && !data.logs.size && !data.foods.size && !data.favorites.size;
 
 // Efface des données locales (uniquement quand on remplace cet appareil par le compte)
 export async function wipeLocal(kinds) {

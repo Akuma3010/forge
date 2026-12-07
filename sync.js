@@ -240,6 +240,12 @@ export function syncNow() {
   return running;
 }
 
+// Appel d'une fonction SQL du serveur (utilisé par les rappels)
+export async function rpc(name, body) {
+  if (!isLoggedIn()) throw new Error('Connecte d’abord la synchronisation (Profil > Synchronisation)');
+  return api('/rest/v1/rpc/' + name, { method: 'POST', body: JSON.stringify(body) });
+}
+
 // ---------- Premier branchement d'un appareil sur le compte
 export async function remoteHasData() {
   const rows = await api('/rest/v1/records?select=id&limit=1');

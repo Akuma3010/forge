@@ -98,3 +98,15 @@ Chaque appareil garde sa propre copie des données (l'app marche toujours hors l
 - Si tu avais installé la toute première version avant la 1.2, tes programmes de départ ont des identifiants différents de ceux d'une installation neuve. Si tu vois PUSH, PULL ou LEG DAY en double après une fusion, supprime simplement les doublons sans historique dans Profil > Mes programmes.
 - Sur l'offre gratuite, Supabase peut mettre en pause un projet inutilisé pendant longtemps. Tes données restent alors sur tes appareils, et le projet se relance depuis le tableau de bord de Supabase.
 - L'export de sauvegarde (Profil > Exporter) reste utile en plus de la synchronisation.
+
+## Nutrition : scanner, favoris, ajout rapide, saisie par phrase, rappels (version 1.4)
+
+Dans l'écran d'ajout d'un repas, trois boutons :
+
+- **Scanner** : vise le code-barres d'un produit. L'app lit le code avec la caméra (décodeur intégré dans `barcode.js`, ou celui du navigateur s'il en a un), cherche le produit sur Open Food Facts et propose « 1 portion », « Le paquet » ou un poids libre. Produit inconnu : tu le crées avec l'étiquette, et il est reconnu aux scans suivants. En secours : « Prendre une photo » ou « Taper le code ».
+- **Écrire** : tape ton repas en une phrase (« 200 g de riz, 150 g de poulet, 1 banane et 2 œufs »). L'app trouve les aliments et les quantités, tu vérifies, puis tu ajoutes tout d'un coup.
+- **Rapide** : saisis directement des calories et des macros, sans chercher d'aliment.
+
+**Repas favoris** : sous un repas qui contient au moins 2 aliments, bouton « Favori ». Il apparaît ensuite en haut de l'écran d'ajout et s'ajoute en une touche.
+
+**Rappels** (Nutrition > réglages > Rappels, ou Profil) : une notification à l'heure choisie seulement si tu n'as rien noté pour le repas. Il faut que la synchronisation soit connectée, l'app installée sur l'écran d'accueil (iPhone avec iOS 16.4 ou plus récent), et la partie serveur installée une fois dans Supabase (dossier `forge-supabase-prive`, à ne jamais mettre sur GitHub).

@@ -121,8 +121,11 @@ const RAW = [
   ['Plats', 'Lasagnes bolognaise', 140, 7.5, 13, 6.5, '1 barquette', 300],
 ];
 
-export const normalize = s => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
-const slug = s => normalize(s).replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
+// baseNorm sert aux identifiants (ne pas modifier : les ids des aliments en dépendent)
+export const baseNorm = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase();
+// normalize sert à la recherche : « oeuf » trouve « Œuf »
+export const normalize = s => baseNorm(s).replace(/œ/g, 'oe').replace(/æ/g, 'ae').replace(/[’']/g, ' ');
+const slug = s => baseNorm(s).replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '');
 
 export const BASE_FOODS = RAW.map(([cat, name, kcal, p, c, f, portionLabel, portionGrams, unit]) => ({
   id: 'base:' + slug(name),

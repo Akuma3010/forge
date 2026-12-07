@@ -8,3 +8,7 @@ export const SYNC_CONFIG = {
   url: 'https://jjvughizpwqcdnaanche.supabase.co',
   key: 'sb_publishable_7dYEdNLMhGZxXphzkAZOAQ_0Ia2Q2z8',
 };
+
+// Rappels (notifications) : clé publique VAPID. Publique par nature ; la clé privée
+// associée reste uniquement dans la fonction Supabase « forge-reminders ».
+export const PUSH_PUBLIC_KEY = 'BNiBUVPhbeVRzPu2HBpC2sCcU3cRUSlb2ycNHmrn9Wtz09MmouoKrfgSSg9pZyIZt18jdrefj3_wA7oUg8M2BZI';

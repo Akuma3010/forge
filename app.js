@@ -2,6 +2,8 @@ import * as store from './store.js';
 import * as st from './stats.js';
 import * as nu from './nutrition.js';
 import * as sync from './sync.js';
+import * as bc from './barcode.js';
+import * as rem from './reminders.js';
 import { lineChart, barChart, bindCharts } from './charts.js';
 import { ICON } from './icons.js';
 import {
@@ -200,7 +202,7 @@ function homeHTML() {
     const dn = active.entries.reduce((a, e) => a + e.sets.filter(s => s.done).length, 0);
     hero = `<button class="hero" style="--pc:${pColor(active)}" data-action="resume-session">
       <div class="hero-main"><span class="pill live"><i></i>Séance en cours</span><h2>${esc(active.programName)}</h2>
-      <p>${dn}/${tot} séries validées · ${fmtDuration(Date.now() - new Date(active.startedAt))}</p></div>
+      <p>${dn}/${tot} séries validées · ${fmtDuration(st.elapsedMs(active))}${active.pausedAt ? ' · en pause' : ''}</p></div>
       <span class="hero-cta">Reprendre ${ICON.chevronR}</span></button>`;
   } else if (sugg) {
     const sets = sugg.items.reduce((a, it) => a + it.sets, 0);
@@ -301,14 +303,16 @@ function loggerHTML(scr) {
   const s = scr.session;
   scr.prev = s.entries.map(en => st.lastPerformance(en.exerciseId, { before: s.startedAt, excludeId: s.id }));
   const right = scr.mode === 'live'
-    ? `<div class="timer" id="lg-timer">${fmtClock(Date.now() - new Date(s.startedAt))}</div>`
+    ? `<button class="timer${s.pausedAt ? ' paused' : ''}" id="lg-timer" data-action="logger-pause" aria-label="${s.pausedAt ? 'Reprendre le chrono' : 'Mettre le chrono en pause'}">${s.pausedAt ? ICON.play : ICON.pause}<span>${fmtClock(st.elapsedMs(s))}</span></button>`
     : `<input class="date-input" type="date" data-change="logger-date" value="${toDateInput(s.startedAt)}">`;
   return `<header class="scr-head">
       <button class="icon-btn" data-action="logger-close" aria-label="Fermer">${scr.mode === 'live' ? ICON.chevronD : ICON.chevronL}</button>
       <div class="scr-title"><small>${scr.mode === 'live' ? 'Séance en cours' : 'Modifier la séance'}</small><h2 style="color:${pColor(s)}">${esc(s.programName)}</h2></div>
       ${right}</header>
     <div class="progress"><i id="lg-progress"></i></div>
-    <div class="scr-body logger">${s.entries.map((_, i) => exCardHTML(scr, i)).join('')}
+    <div class="scr-body logger">${s.pausedAt && scr.mode === 'live' ? `<button class="pause-banner" data-action="logger-pause">${ICON.pause} Séance en pause · touche pour reprendre</button>` : ''}
+      ${s.entries.map((_, i) => exCardHTML(scr, i)).join('')}
+      <button class="btn secondary block" data-action="ex-add">${ICON.plus} Ajouter un exercice</button>
       <p class="hint center">Astuce : touche ✓ sans rien écrire pour reprendre les valeurs grisées.</p></div>
     <footer class="scr-foot">${scr.mode === 'live'
       ? `<button class="btn primary block lg" data-action="logger-finish">Terminer la séance</button>`
@@ -325,8 +329,9 @@ function exCardHTML(scr, i) {
     : `<div class="ex-prev"><span class="lbl">Première fois sur cet exercice</span></div>`;
   return `<section class="card ex-card${done && done === en.sets.length ? ' complete' : ''}" data-card="${i}">
     <div class="ex-head"><div><h3>${esc(store.exName(en.exerciseId, en.name))}</h3>
-      <small>${en.plannedSets} × ${repRange(en.repMin, en.repMax)} reps prévues</small></div>
-      <span class="ex-count" data-count="${i}">${done}/${en.sets.length}</span></div>
+      <small>${en.plannedSets} × ${repRange(en.repMin, en.repMax)} reps prévues${en.extra ? ' · ajouté à cette séance' : ''}</small></div>
+      <div class="ex-right"><span class="ex-count" data-count="${i}">${done}/${en.sets.length}</span>
+      <button class="icon-btn sm ghost" data-action="ex-menu" data-ex="${i}" aria-label="Options de l’exercice">${ICON.more}</button></div></div>
     ${prevHTML}
     ${en.sets.length ? `<div class="set-grid set-labels"><span>Série</span><span>kg</span><span>Reps</span><span>RIR</span><span></span></div>` : ''}
     ${en.sets.map((s, j) => setRowHTML(scr, i, j)).join('')}
@@ -364,7 +369,8 @@ function mountLogger(scr) {
     clearInterval(scr.timer);
     scr.timer = setInterval(() => {
       const t = el.querySelector('#lg-timer');
-      if (t) t.textContent = fmtClock(Date.now() - new Date(scr.session.startedAt));
+      const span = t && t.querySelector('span');
+      if (span) span.textContent = fmtClock(st.elapsedMs(scr.session));
     }, 1000);
   }
   if (el._wired) return;
@@ -454,6 +460,128 @@ async function setMenu(scr, i, j) {
   scheduleSave(scr);
 }
 
+// ---------- Pause du chrono
+function closePause(s) {
+  if (!s.pausedAt) return;
+  s.pausedMs = (s.pausedMs || 0) + Math.max(0, Date.now() - new Date(s.pausedAt).getTime());
+  s.pausedAt = null;
+}
+function togglePause(scr) {
+  const s = scr.session;
+  if (s.pausedAt) { closePause(s); toast('Chrono relancé'); }
+  else { s.pausedAt = nowISO(); toast('Séance en pause'); }
+  scr.dirty = true;
+  drawScreen(scr);
+  scheduleSave(scr);
+}
+
+// ---------- Choisir ou créer un exercice (séance et éditeur de programme)
+function programOf(exId) {
+  return store.programs().find(p => p.items.some(i => i.exerciseId === exId));
+}
+async function chooseExercise(exclude = new Set()) {
+  const mode = await sheet({
+    title: 'Ajouter un exercice',
+    actions: [
+      { label: 'Choisir un exercice existant', value: 'pick', style: 'primary' },
+      { label: 'Créer un nouvel exercice', value: 'new' },
+      { label: 'Annuler', value: null, style: 'cancel' },
+    ],
+  });
+  if (mode === 'new') {
+    const r = await sheet({
+      title: 'Nouvel exercice', input: { placeholder: 'Ex. : Crunch à la poulie' },
+      actions: [{ label: 'Ajouter', value: 'ok', style: 'primary' }, { label: 'Annuler', value: null, style: 'cancel' }],
+    });
+    if (!r || !r.text) return null;
+    return (await store.createExercise(r.text)).id;
+  }
+  if (mode === 'pick') {
+    const list = store.exercises().filter(e => !exclude.has(e.id));
+    if (!list.length) { toast('Tous tes exercices sont déjà là'); return null; }
+    return sheet({
+      title: 'Choisir un exercice',
+      actions: [...list.map(e => { const p = programOf(e.id); return { label: e.name + (p ? ` · ${p.name}` : ''), value: e.id }; }),
+        { label: 'Annuler', value: null, style: 'cancel' }],
+    });
+  }
+  return null;
+}
+// Séries et répétitions par défaut : celles du programme qui contient déjà l'exercice, sinon 3 × 8-12
+function exerciseDefaults(exId) {
+  const it = programOf(exId)?.items.find(i => i.exerciseId === exId);
+  return it ? { sets: it.sets, repMin: it.repMin, repMax: it.repMax } : { sets: 3, repMin: 8, repMax: 12 };
+}
+
+// ---------- Ajouter / retirer un exercice dans une séance
+const liveProgram = scr => {
+  const p = store.program(scr.session.programId);
+  return scr.mode === 'live' && p && !p.deletedAt ? p : null;
+};
+async function addExerciseToSession(scr) {
+  const s = scr.session;
+  const exId = await chooseExercise(new Set(s.entries.map(e => e.exerciseId)));
+  if (!exId) return;
+  const name = store.exName(exId);
+  const prog = liveProgram(scr);
+  const inProg = prog && prog.items.some(i => i.exerciseId === exId);
+  let scope = 'once';
+  if (prog && !inProg) {
+    scope = await sheet({
+      title: `Ajouter « ${name} »`,
+      message: `Pour cette séance seulement, ou à chaque séance ${prog.name} ?`,
+      actions: [
+        { label: 'Seulement cette séance', value: 'once', style: 'primary' },
+        { label: `À chaque séance ${prog.name}`, value: 'always' },
+        { label: 'Annuler', value: null, style: 'cancel' },
+      ],
+    });
+    if (!scope) return;
+  }
+  const d = exerciseDefaults(exId);
+  const entry = { exerciseId: exId, name, plannedSets: d.sets, repMin: d.repMin, repMax: d.repMax, sets: Array.from({ length: d.sets }, store.emptySet) };
+  if (scope === 'once' && !inProg) entry.extra = true;
+  s.entries.push(entry);
+  if (scope === 'always') {
+    prog.items.push({ exerciseId: exId, sets: d.sets, repMin: d.repMin, repMax: d.repMax });
+    await store.saveProgram(prog);
+  }
+  scr.dirty = true;
+  drawScreen(scr);
+  scheduleSave(scr);
+  scr.el.querySelector(`[data-card="${s.entries.length - 1}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  toast(scope === 'always' ? `Ajouté à cette séance et au programme ${prog.name}` : 'Ajouté à cette séance');
+}
+async function exerciseMenu(scr, i) {
+  const s = scr.session, en = s.entries[i];
+  const name = store.exName(en.exerciseId, en.name);
+  const prog = liveProgram(scr);
+  const inProg = prog && prog.items.some(x => x.exerciseId === en.exerciseId);
+  const actions = [{ label: 'Retirer de cette séance', value: 'once', style: 'danger' }];
+  if (inProg) actions.push({ label: `Retirer aussi du programme ${prog.name}`, value: 'always', style: 'danger' });
+  actions.push({ label: 'Annuler', value: null, style: 'cancel' });
+  const v = await sheet({ title: name, message: inProg ? 'Ton historique sur cet exercice est conservé dans tous les cas.' : '', actions });
+  if (!v) return;
+  const done = en.sets.filter(x => x.done).length;
+  if (done) {
+    const c = await sheet({
+      title: `${done} série${done > 1 ? 's' : ''} déjà validée${done > 1 ? 's' : ''}`,
+      message: `Elle${done > 1 ? 's seront perdues' : ' sera perdue'} pour cette séance. Retirer quand même ?`,
+      actions: [{ label: 'Retirer quand même', value: 'ok', style: 'danger' }, { label: 'Annuler', value: null, style: 'cancel' }],
+    });
+    if (c !== 'ok') return;
+  }
+  s.entries.splice(i, 1);
+  if (v === 'always') {
+    prog.items = prog.items.filter(x => x.exerciseId !== en.exerciseId);
+    await store.saveProgram(prog);
+  }
+  scr.dirty = true;
+  drawScreen(scr);
+  scheduleSave(scr);
+  toast(v === 'always' ? `Retiré de la séance et du programme ${prog.name}` : 'Retiré de cette séance');
+}
+
 // Séries remplies mais pas cochées : on demande quoi en faire
 async function resolveUnchecked(s) {
   const pending = s.entries.flatMap(en => en.sets.filter(x => !x.done && x.reps > 0));
@@ -507,6 +635,7 @@ async function finishSession(scr) {
   }
   pendingSave = null;
   cleanSets(s);
+  closePause(s);
   s.status = 'done';
   s.endedAt = nowISO();
   await store.saveSession(s);
@@ -825,15 +954,15 @@ function nutritionHTML() {
   const summary = `<div class="card nut-sum">
     <div class="ns-top"><div class="ring-wrap">${ringHTML(tot.kcal, tg.kcal)}<div class="ring-txt"><b>${fmtInt(tot.kcal)}</b><small>/ ${fmtInt(tg.kcal)} kcal</small></div></div>
     <div class="nut-side"><small>${rest >= 0 ? 'Reste à manger' : 'Au-dessus de l’objectif'}</small><b class="${rest < 0 ? 'over' : ''}">${fmtInt(Math.abs(rest))} kcal</b>
-    <small class="muted">Objectif calculé sur ${fmtNum(Math.round(tg.weight * 10) / 10)} kg</small></div></div>
+    <small class="muted">${goalSourceText(tg)}</small>${tg.manual && Math.abs(tg.macroKcal - tg.kcal) >= 20 ? `<small class="muted">Tes macros font ${fmtInt(tg.macroKcal)} kcal</small>` : ''}</div></div>
     ${macroBars(tot, tg)}</div>`;
   const dayLogs = store.logsFor(key), yLogs = store.logsFor(shiftDay(key, -1));
   const meals = nu.MEALS.map(([mk, label]) => {
     const list = dayLogs.filter(l => l.meal === mk), t = nu.sumEntries(list);
     const canCopy = !list.length && yLogs.some(l => l.meal === mk);
     return `<section class="card meal"><div class="meal-head"><div><h3>${label}</h3>${list.length ? `<small>P ${r0(t.p)} · G ${r0(t.c)} · L ${r0(t.f)} g</small>` : ''}</div>${list.length ? `<b>${fmtInt(t.kcal)} <small>kcal</small></b>` : ''}</div>
-      ${list.map(l => `<button class="food-row" data-action="nut-entry" data-id="${l.id}"><span class="fr-main"><b>${esc(l.name)}</b><small>${fmtNum(l.grams)} ${l.unit || 'g'}${l.brand ? ' · ' + esc(l.brand) : ''}</small></span><span class="fr-kcal">${fmtInt(nu.entryValues(l).kcal)}<small> kcal</small></span></button>`).join('')}
-      <div class="meal-actions"><button class="btn-soft" data-action="nut-add" data-meal="${mk}">${ICON.plus} Ajouter</button>${canCopy ? `<button class="btn-soft" data-action="nut-copy" data-meal="${mk}">Copier d’hier</button>` : ''}</div></section>`;
+      ${list.map(l => `<button class="food-row" data-action="nut-entry" data-id="${l.id}"><span class="fr-main"><b>${esc(l.name)}</b><small>${l.quick ? 'Ajout rapide' : `${fmtNum(l.grams)} ${l.unit || 'g'}`}${l.brand ? ' · ' + esc(l.brand) : ''}</small></span><span class="fr-kcal">${fmtInt(nu.entryValues(l).kcal)}<small> kcal</small></span></button>`).join('')}
+      <div class="meal-actions"><button class="btn-soft" data-action="nut-add" data-meal="${mk}">${ICON.plus} Ajouter</button>${canCopy ? `<button class="btn-soft" data-action="nut-copy" data-meal="${mk}">Copier d’hier</button>` : ''}${list.length >= 2 ? `<button class="btn-soft" data-action="fav-save" data-meal="${mk}">${ICON.star} Favori</button>` : ''}</div></section>`;
   }).join('');
   const days = nu.lastDays(7);
   const logged = days.filter(d => d.kcal > 0);
@@ -858,7 +987,9 @@ function weightCardHTML() {
     const v = tr.perWeek, gaining = span > 0;
     let advice = '';
     if (gaining) {
-      if (v < 0.15) advice = 'Prise lente : si ça dure 2 semaines, augmente tes glucides d’environ 0,5 g/kg.';
+      if (v < 0.15) advice = store.goals().macroMode === 'grams'
+        ? 'Prise lente : si ça dure 2 semaines, augmente tes glucides d’environ 30 g (et tes calories d’environ 120 kcal).'
+        : 'Prise lente : si ça dure 2 semaines, augmente tes glucides d’environ 0,5 g/kg.';
       else if (v > 0.6) advice = 'Prise rapide : tu peux baisser un peu les glucides pour limiter la prise de gras.';
       else advice = 'Bon rythme : environ 0,25 à 0,5 kg par semaine est une cible courante en prise de masse.';
     }
@@ -891,6 +1022,11 @@ function addFoodHTML(scr) {
       <button class="btn-done" data-action="back">OK</button></header>
     ${inMeal.length ? `<div class="meal-strip">${inMeal.length} aliment${inMeal.length > 1 ? 's' : ''} · <b>${fmtInt(t.kcal)} kcal</b> · P ${r0(t.p)} · G ${r0(t.c)} · L ${r0(t.f)} g</div>` : ''}
     <div class="search-bar">${ICON.search}<input data-nut-search type="search" enterkeyhint="search" autocomplete="off" placeholder="Aliment ou code-barres" value="${esc(scr.q)}"></div>
+    <div class="af-actions">
+      <button data-action="nut-scan">${ICON.barcode}<span>Scanner</span></button>
+      <button data-action="nut-phrase">${ICON.edit}<span>Écrire</span></button>
+      <button data-action="nut-quick">${ICON.flame}<span>Rapide</span></button>
+    </div>
     <div class="scr-body" id="af-results">${addFoodResultsHTML(scr)}</div>`;
 }
 function addFoodResultsHTML(scr) {
@@ -898,7 +1034,11 @@ function addFoodResultsHTML(scr) {
   const create = `<div class="card list mt"><button class="list-row" data-action="nut-create"><span class="lr-ic">${ICON.plus}</span><span class="lr-main"><b>Créer un aliment</b><small>Avec les valeurs de l’étiquette (pour 100 g)</small></span>${ICON.chevronR}</button></div>`;
   if (!q) {
     const rec = nu.recentFoods();
-    return (rec.length
+    const favs = store.favorites();
+    const favHTML = favs.length ? `<div class="sec-head"><h3>Repas favoris</h3></div><div class="card list">${favs.map(fv => `<div class="fav-row">
+        <button class="fav-main" data-action="fav-add" data-id="${fv.id}"><span class="lr-ic">${ICON.star}</span><span class="lr-main"><b>${esc(fv.name)}</b><small>${fv.items.length} aliment${fv.items.length > 1 ? 's' : ''} · ${fmtInt(favKcal(fv))} kcal</small></span>${ICON.plus}</button>
+        <button class="icon-btn sm ghost" data-action="fav-menu" data-id="${fv.id}" aria-label="Options du favori">${ICON.more}</button></div>`).join('')}</div>` : '';
+    return favHTML + (rec.length
       ? `<div class="sec-head"><h3>Récents</h3></div><div class="card list">${rec.map(r => foodRowHTML(r.food)).join('')}</div>`
       : `<div class="card">${empty('Cherche ton premier aliment', 'Tape par exemple « riz », « poulet » ou « banane ». Les aliments que tu utilises apparaîtront ensuite ici.', ICON.search)}</div>`) + create;
   }
@@ -964,7 +1104,9 @@ function qtyPreview(scr) {
 }
 function qtyHTML(scr) {
   const f = scr.food, unit = f.unit || 'g';
-  const chips = [...(f.portion ? [[f.portion.grams, `${f.portion.label} · ${fmtNum(f.portion.grams)} ${unit}`]] : []), ...[50, 100, 150, 200, 250].map(g => [g, `${g} ${unit}`])];
+  const chips = [...(f.portion ? [[f.portion.grams, `${f.portion.label} · ${fmtNum(f.portion.grams)} ${unit}`]] : []),
+    ...(f.package && f.package.grams !== f.portion?.grams ? [[f.package.grams, `${f.package.label} · ${fmtNum(f.package.grams)} ${unit}`]] : []),
+    ...[50, 100, 150, 200, 250].map(g => [g, `${g} ${unit}`])];
   return `${head(esc(f.name), f.brand ? esc(f.brand) : (scr.entry ? 'Modifier' : 'Quantité'))}
     <div class="scr-body">
       <div class="card qty-card"><label class="qty-input"><input class="num" data-qty inputmode="decimal" autocomplete="off" value="${fmtInput(scr.grams)}"><span>${unit}</span></label>
@@ -1009,11 +1151,365 @@ function entryFood(l) {
   return { id: l.foodId, name: l.name, brand: l.brand, unit: l.unit || 'g', ...l.per100, portion: store.food(l.foodId)?.portion || null };
 }
 
+// ---------- Scanner de code-barres
+function openScanner(from) {
+  push({ key: 'scanner', up: true, meal: from.meal, date: from.date, render: scannerHTML, mount: mountScanner, unmount: s => { s.stopLoop?.(); bc.stopCamera(s.stream); } });
+}
+function scannerHTML(scr) {
+  return `<div class="scan-wrap">
+      <video id="scan-video" playsinline muted autoplay></video>
+      <div class="scan-shade"><div class="scan-frame"><i></i></div></div>
+      <header class="scan-head"><button class="icon-btn" data-action="back" aria-label="Fermer">${ICON.chevronD}</button><b>Scanner un produit</b><span class="icon-btn ghost"></span></header>
+      <div class="scan-foot">
+        <p id="scan-msg">${scr.msg || 'Place le code-barres dans le cadre, bien à plat.'}</p>
+        <div class="row-btns">
+          <button class="btn secondary block" data-action="scan-photo">${ICON.camera} Prendre une photo</button>
+          <button class="btn secondary block" data-action="scan-type">Taper le code</button>
+        </div>
+      </div>
+    </div>`;
+}
+async function mountScanner(scr) {
+  if (scr.started) return;
+  scr.started = true;
+  const video = scr.el.querySelector('#scan-video');
+  try {
+    scr.stream = await bc.startCamera(video);
+    scr.stopLoop = bc.scanLoop(video, code => handleBarcode(scr, code));
+  } catch (e) {
+    const msg = e.name === 'NotAllowedError'
+      ? 'Accès à la caméra refusé. Autorise-le pour Forge dans les réglages de l’iPhone, ou utilise « Prendre une photo ».'
+      : 'Caméra indisponible ici. Utilise « Prendre une photo » ou « Taper le code ».';
+    const m = scr.el.querySelector('#scan-msg');
+    if (m) m.textContent = msg;
+  }
+}
+async function handleBarcode(scr, code) {
+  if (scr.busy) return;
+  scr.busy = true;
+  navigator.vibrate?.(40);
+  const m = scr.el.querySelector('#scan-msg');
+  if (m) m.textContent = `Code ${code} : recherche du produit…`;
+  let food = null, offline = false;
+  try { food = await nu.lookupBarcode(code); } catch { offline = true; }
+  scr.stopLoop?.();
+  bc.stopCamera(scr.stream);
+  const { meal, date } = scr;
+  if (food) {
+    removeTopInstant();
+    openQty({ food, meal, date });
+    return;
+  }
+  const v = await sheet({
+    title: offline ? 'Pas de connexion' : 'Produit inconnu',
+    message: offline
+      ? `Impossible de chercher le code ${code} sans réseau. Tu peux créer le produit avec les valeurs de l’étiquette.`
+      : `Le code ${code} n’est pas dans Open Food Facts. Crée-le avec les valeurs de l’étiquette : la prochaine fois, le scan le reconnaîtra.`,
+    actions: [
+      { label: 'Créer le produit', value: 'create', style: 'primary' },
+      { label: 'Scanner à nouveau', value: 'retry' },
+      { label: 'Annuler', value: null, style: 'cancel' },
+    ],
+  });
+  if (v === 'create') {
+    removeTopInstant();
+    openCreateFood({ meal, date, q: '', barcode: code });
+  } else if (v === 'retry') {
+    scr.busy = false; scr.started = false;
+    drawScreen(scr);
+  } else {
+    pop();
+  }
+}
+function scanFromPhoto(scr) {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'image/*';
+  input.setAttribute('capture', 'environment');
+  input.onchange = async () => {
+    const f = input.files[0];
+    if (!f) return;
+    const m = scr.el.querySelector('#scan-msg');
+    if (m) m.textContent = 'Lecture de la photo…';
+    const code = await bc.decodeFile(f).catch(() => null);
+    if (code) handleBarcode(scr, code);
+    else { toast('Code illisible : rapproche-toi et évite les reflets'); if (m) m.textContent = 'Place le code-barres dans le cadre, bien à plat.'; }
+  };
+  input.click();
+}
+async function typeBarcode(scr) {
+  const r = await sheet({
+    title: 'Code-barres', message: 'Les chiffres sous les barres (8 ou 13 chiffres).',
+    input: { inputmode: 'numeric', placeholder: '3017620422003' },
+    actions: [{ label: 'Chercher', value: 'ok', style: 'primary' }, { label: 'Annuler', value: null, style: 'cancel' }],
+  });
+  const code = r?.text?.replace(/\D/g, '');
+  if (!code) return;
+  if (!/^\d{8,14}$/.test(code)) return toast('Un code-barres fait 8 à 13 chiffres');
+  handleBarcode(scr, code);
+}
+
+// ---------- Ajout rapide (calories et macros sans aliment)
+function openQuick({ meal, date, entry = null }) {
+  const v = entry ? entry.per100 : {};
+  push({
+    key: 'quick', meal, date, entry,
+    draft: { name: entry?.name === 'Ajout rapide' ? '' : (entry?.name || ''), kcal: v.kcal ?? '', p: v.p ?? '', c: v.c ?? '', f: v.f ?? '' },
+    render: quickHTML, mount: mountQuick,
+  });
+}
+function quickHTML(scr) {
+  const d = scr.draft;
+  const f = (k, label, unit, attrs = 'inputmode="decimal" placeholder="0"') => `<label class="f-row"><span>${label}</span><input data-qk="${k}" value="${esc(fmtInput(d[k] === '' ? null : d[k]))}" ${attrs}>${unit ? `<em>${unit}</em>` : ''}</label>`;
+  return `${head('Ajout rapide', scr.entry ? 'Modifier' : nu.mealLabel(scr.meal))}
+    <div class="scr-body">
+      <div class="card form">
+        <label class="f-row"><span>Nom</span><input data-qk="name" value="${esc(d.name)}" placeholder="Ex. : Burger au resto"></label>
+        ${f('kcal', 'Calories', 'kcal', `inputmode="decimal" placeholder="${draftKcal(d) ? fmtInt(draftKcal(d)) : 'Obligatoire'}" id="qk-kcal"`)}
+        ${f('p', 'Protéines', 'g')}${f('c', 'Glucides', 'g')}${f('f', 'Lipides', 'g')}
+      </div>
+      <p class="hint">Pour un plat dont tu connais à peu près les valeurs. Sans calories saisies, elles sont calculées à partir des macros.</p>
+      <div class="card"><div class="card-label">Repas</div>${seg('qk-meal', scr.meal, nu.MEALS.map(([k, l]) => [k, l.replace('Petit-déjeuner', 'P.-déj.')]), 'small')}</div>
+    </div>
+    <footer class="scr-foot${scr.entry ? ' two' : ''}">${scr.entry
+      ? `<button class="btn danger-soft block" data-action="qty-delete">${ICON.trash} Supprimer</button><button class="btn primary block" data-action="quick-save">Enregistrer</button>`
+      : `<button class="btn primary block lg" data-action="quick-save">Ajouter</button>`}</footer>`;
+}
+function mountQuick(scr) {
+  const el = scr.el;
+  if (el._wired) return;
+  el._wired = true;
+  el.addEventListener('input', e => {
+    const k = e.target.dataset.qk;
+    if (!k) return;
+    scr.draft[k] = e.target.value;
+    if (['p', 'c', 'f'].includes(k)) {
+      const kc = draftKcal(scr.draft);
+      el.querySelector('#qk-kcal').placeholder = kc ? fmtInt(kc) : 'Obligatoire';
+    }
+  });
+}
+async function saveQuick(scr) {
+  const d = scr.draft;
+  const kcal = parseNum(d.kcal) ?? draftKcal(d);
+  if (!kcal) return toast('Indique au moins les calories');
+  const l = scr.entry ? { ...scr.entry } : { date: scr.date, foodId: 'quick', quick: true, brand: '', unit: '', grams: 100 };
+  l.name = d.name.trim() || 'Ajout rapide';
+  l.meal = scr.meal;
+  l.per100 = { kcal: Math.round(kcal), p: parseNum(d.p) || 0, c: parseNum(d.c) || 0, f: parseNum(d.f) || 0 };
+  await store.saveLog(l);
+  pop();
+  refreshAddFood(scr.meal);
+  toast(scr.entry ? 'Modifié' : `Ajouté · ${fmtInt(kcal)} kcal`);
+}
+const refreshAddFood = meal => {
+  const af = ui.stack.find(s => s.key === 'addfood');
+  if (af) { af.q = ''; af.online = null; if (meal) af.meal = meal; drawScreen(af); }
+};
+
+// ---------- Saisie par phrase
+function openPhrase(from) {
+  push({ key: 'phrase', meal: from.meal, date: from.date, text: '', items: null, render: phraseHTML, mount: mountPhrase });
+}
+function phraseItemHTML(it, i) {
+  const f = it.food;
+  const v = f ? { kcal: f.kcal * it.grams / 100 } : null;
+  return `<div class="card ph-item${f ? '' : ' missing'}">
+    <div class="ph-top"><small>« ${esc(it.raw)} »</small><button class="icon-btn sm ghost" data-action="ph-remove" data-i="${i}" aria-label="Retirer">${ICON.close}</button></div>
+    ${f ? `<button class="ph-food" data-action="ph-change" data-i="${i}"><b>${esc(f.name)}</b>${f.brand ? `<small>${esc(f.brand)}</small>` : ''}${ICON.chevronD}</button>
+      <div class="ph-qty"><input class="num" data-ph="${i}" inputmode="decimal" value="${fmtInput(Math.round(it.grams))}"><span>${f.unit || 'g'}${it.approx ? ' · à vérifier' : ''}</span><b>${fmtInt(v.kcal)} kcal</b></div>`
+      : `<p class="hint">Aliment introuvable dans ta base.</p><button class="btn-soft" data-action="ph-search" data-i="${i}">${ICON.search} Chercher</button>`}
+  </div>`;
+}
+function phraseHTML(scr) {
+  const items = scr.items;
+  const ok = items ? items.filter(x => x.food && x.grams > 0) : [];
+  const tot = ok.reduce((a, x) => a + x.food.kcal * x.grams / 100, 0);
+  return `${head('Écrire mon repas', nu.mealLabel(scr.meal))}
+    <div class="scr-body">
+      <div class="card"><textarea class="ph-text" data-ph-text rows="3" placeholder="Ex. : 200 g de riz, 150 g de poulet, 1 banane et 2 œufs">${esc(scr.text)}</textarea>
+        <button class="btn secondary block mt" data-action="ph-parse">Analyser</button></div>
+      ${items ? (items.length ? `<div class="sec-head"><h3>${ok.length} aliment${ok.length > 1 ? 's' : ''} · ${fmtInt(tot)} kcal</h3></div>${items.map(phraseItemHTML).join('')}
+        <p class="hint">Vérifie les quantités marquées « à vérifier » : elles sont estimées (portion habituelle ou 100 g). Touche un aliment pour en choisir un autre.</p>`
+        : `<p class="hint">Je n’ai rien reconnu. Sépare les aliments par des virgules, avec la quantité devant : « 200 g de riz, 2 œufs ».</p>`)
+        : `<p class="hint">Écris ce que tu as mangé, séparé par des virgules ou « et ». Les quantités peuvent être en g, kg, ml, cl, cuillères, portions ou en nombre (« 2 œufs »).</p>`}
+    </div>
+    ${ok.length ? `<footer class="scr-foot"><button class="btn primary block lg" data-action="ph-add">Ajouter ${ok.length} aliment${ok.length > 1 ? 's' : ''}</button></footer>` : ''}`;
+}
+function mountPhrase(scr) {
+  const el = scr.el;
+  if (!el._wired) {
+    el._wired = true;
+    el.addEventListener('input', e => {
+      if (e.target.matches('[data-ph-text]')) scr.text = e.target.value;
+      if (e.target.dataset.ph != null) {
+        const it = scr.items[+e.target.dataset.ph];
+        it.grams = parseNum(e.target.value) || 0;
+        it.approx = false;
+      }
+    });
+    el.addEventListener('change', e => { if (e.target.dataset.ph != null) drawScreen(scr); });
+  }
+  if (!scr.items && !scr.focused) { scr.focused = true; setTimeout(() => el.querySelector('[data-ph-text]')?.focus(), 350); }
+}
+function parsePhraseNow(scr) {
+  scr.items = nu.parsePhrase(scr.text).map(it => {
+    const m = nu.matchFood(it.name);
+    const g = m.food ? nu.gramsFor(it, m.food) : { grams: 0, approx: true };
+    return { ...it, food: m.food, alternatives: m.alternatives, grams: g.grams, approx: g.approx };
+  });
+  drawScreen(scr);
+}
+async function phraseChange(scr, i) {
+  const it = scr.items[i];
+  const alts = it.alternatives || [];
+  const id = await sheet({
+    title: `« ${it.raw} »`,
+    actions: [...alts.map(f => ({ label: f.name + (f.brand ? ` · ${f.brand}` : ''), value: f.id })),
+      { label: 'Chercher un autre aliment', value: '__search' }, { label: 'Annuler', value: null, style: 'cancel' }],
+  });
+  if (!id) return;
+  if (id === '__search') return phraseSearch(scr, i);
+  const f = alts.find(x => x.id === id);
+  it.food = f;
+  const g = nu.gramsFor(it, f);
+  it.grams = g.grams; it.approx = g.approx;
+  drawScreen(scr);
+}
+async function phraseSearch(scr, i) {
+  const it = scr.items[i];
+  const r = await sheet({
+    title: 'Chercher un aliment', input: { value: it.name },
+    actions: [{ label: 'Chercher', value: 'ok', style: 'primary' }, { label: 'Annuler', value: null, style: 'cancel' }],
+  });
+  if (!r?.text) return;
+  const found = nu.searchLocal(r.text, 8);
+  if (!found.length) return toast('Rien trouvé. Crée l’aliment depuis l’écran d’ajout.');
+  it.alternatives = found;
+  it.food = null;
+  return phraseChange(scr, i);
+}
+async function phraseAdd(scr) {
+  const ok = scr.items.filter(x => x.food && x.grams > 0);
+  for (const it of ok) {
+    const f = it.food;
+    if (f.source === 'off' && !store.data.foods.has(f.id)) await store.saveFood({ ...f });
+    await store.saveLog({ date: scr.date, meal: scr.meal, foodId: f.id, name: f.name, brand: f.brand || '', unit: f.unit || 'g', per100: { kcal: f.kcal, p: f.p, c: f.c, f: f.f }, grams: Math.round(it.grams) });
+  }
+  const kcal = ok.reduce((a, x) => a + x.food.kcal * x.grams / 100, 0);
+  pop();
+  refreshAddFood(scr.meal);
+  toast(`${ok.length} aliment${ok.length > 1 ? 's' : ''} ajouté${ok.length > 1 ? 's' : ''} · ${fmtInt(kcal)} kcal`);
+}
+
+// ---------- Repas favoris
+const favKcal = fav => fav.items.reduce((a, it) => a + it.per100.kcal * it.grams / 100, 0);
+async function saveMealAsFavorite(meal) {
+  const key = ui.nutDate || todayKey();
+  const list = store.logsFor(key).filter(l => l.meal === meal);
+  if (!list.length) return;
+  const r = await sheet({
+    title: 'Enregistrer comme favori',
+    message: `${list.length} aliment${list.length > 1 ? 's' : ''} · ${fmtInt(nu.sumEntries(list).kcal)} kcal. Tu pourras l’ajouter en une touche.`,
+    input: { value: `${nu.mealLabel(meal)} habituel` },
+    actions: [{ label: 'Enregistrer', value: 'ok', style: 'primary' }, { label: 'Annuler', value: null, style: 'cancel' }],
+  });
+  if (!r?.text) return;
+  await store.saveFavorite({
+    name: r.text,
+    items: list.map(l => ({ foodId: l.foodId, name: l.name, brand: l.brand || '', unit: l.unit, quick: !!l.quick, per100: { ...l.per100 }, grams: l.grams })),
+  });
+  toast('Favori enregistré');
+}
+async function addFavoriteToMeal(scr, id) {
+  const fav = store.data.favorites.get(id);
+  if (!fav) return;
+  for (const it of fav.items) {
+    const l = { date: scr.date, meal: scr.meal, foodId: it.foodId, name: it.name, brand: it.brand, unit: it.unit, per100: { ...it.per100 }, grams: it.grams };
+    if (it.quick) l.quick = true;
+    await store.saveLog(l);
+  }
+  drawScreen(scr);
+  toast(`${fav.name} ajouté · ${fmtInt(favKcal(fav))} kcal`);
+}
+async function favoriteMenu(id) {
+  const fav = store.data.favorites.get(id);
+  if (!fav) return;
+  const v = await sheet({
+    title: fav.name,
+    message: fav.items.map(it => `${it.name}${it.quick ? '' : ` (${fmtNum(it.grams)} ${it.unit || 'g'})`}`).join(', '),
+    actions: [{ label: 'Renommer', value: 'rename' }, { label: 'Supprimer ce favori', value: 'del', style: 'danger' }, { label: 'Annuler', value: null, style: 'cancel' }],
+  });
+  if (v === 'rename') {
+    const r = await sheet({ title: 'Renommer', input: { value: fav.name }, actions: [{ label: 'Enregistrer', value: 'ok', style: 'primary' }, { label: 'Annuler', value: null, style: 'cancel' }] });
+    if (r?.text) { fav.name = r.text; await store.saveFavorite(fav); }
+  } else if (v === 'del') {
+    await store.deleteFavorite(id);
+    toast('Favori supprimé');
+  }
+  const t = top();
+  if (t?.key === 'addfood') drawScreen(t);
+}
+
+// ---------- Rappels de repas
+function openReminders() { push({ key: 'reminders', busy: false, render: remindersHTML }); }
+function remindersHTML(scr) {
+  const s = rem.get(), sup = rem.support(), logged = sync.isLoggedIn();
+  const warn = (t, extra = '') => `<div class="card warn-card">${ICON.bell}<div><p>${t}</p>${extra}</div></div>`;
+  let notice = '';
+  if (sup === 'install') notice = warn('Sur iPhone, les notifications ne marchent que dans l’app installée : dans Safari, touche Partager puis « Sur l’écran d’accueil », et ouvre Forge depuis son icône.');
+  else if (sup === 'unsupported') notice = warn('Ce navigateur ne permet pas les notifications.');
+  else if (sup === 'denied') notice = warn('Les notifications sont bloquées pour Forge. Autorise-les dans les Réglages de l’iPhone > Notifications > Forge.');
+  else if (!logged) notice = warn('Les rappels passent par ton serveur : connecte d’abord la synchronisation.', `<button class="btn-soft mt" data-action="open-sync">${ICON.cloud} Synchronisation</button>`);
+  const canEnable = sup === 'ok' && logged;
+  const meals = nu.MEALS.map(([k, label]) => {
+    const m = s.meals[k];
+    return `<div class="rem-row"><span class="lr-main"><b>${label}</b></span>
+      <input class="time-input" type="time" data-rem-time="${k}" value="${esc(m.time)}" ${m.on ? '' : 'disabled'}>
+      <button class="switch${m.on ? ' on' : ''}" data-action="rem-toggle" data-meal="${k}" role="switch" aria-checked="${m.on}" aria-label="${label}"><i></i></button></div>`;
+  }).join('');
+  return `${head('Rappels', 'Nutrition')}
+    <div class="scr-body">
+      ${notice}
+      <div class="card rem-status"><span class="ss-dot ${s.enabled ? 'idle' : ''}"></span><div><b>${s.enabled ? 'Rappels activés sur cet appareil' : 'Rappels désactivés'}</b>
+        <small>${s.enabled ? 'Tu es prévenu seulement si tu n’as rien noté pour le repas.' : 'Une notification si tu oublies de noter un repas.'}</small></div></div>
+      ${s.enabled
+        ? `<div class="row-btns"><button class="btn secondary block" data-action="rem-test">Tester</button><button class="btn danger-soft block" data-action="rem-disable">Désactiver</button></div>`
+        : `<button class="btn primary block mt" data-action="rem-enable" ${canEnable && !scr.busy ? '' : 'disabled'}>${ICON.bell} ${scr.busy ? 'Activation…' : 'Activer les rappels'}</button>`}
+      <div class="sec-head mt"><h3>Repas et heures</h3></div>
+      <div class="card list">${meals}</div>
+      <p class="hint">À l’heure choisie, le serveur regarde si tu as noté au moins un aliment pour ce repas. Sinon, tu reçois une notification. La vérification a lieu toutes les 10 minutes : le rappel peut arriver jusqu’à 10 minutes après l’heure.</p>
+    </div>`;
+}
+async function remindersAction(action, el) {
+  const scr = top();
+  try {
+    if (action === 'rem-enable') {
+      scr.busy = true; drawScreen(scr);
+      await rem.enable();
+      toast('Rappels activés');
+    } else if (action === 'rem-disable') {
+      await rem.disable();
+      toast('Rappels désactivés');
+    } else if (action === 'rem-test') {
+      await rem.test();
+    } else if (action === 'rem-toggle') {
+      const k = el.dataset.meal;
+      await rem.setMeal(k, { on: !rem.get().meals[k].on });
+    }
+  } catch (e) {
+    toast(e.message || 'Impossible d’activer les rappels');
+  } finally {
+    scr.busy = false;
+    if (top() === scr) drawScreen(scr);
+  }
+}
+
 // ---------- Créer un aliment
 function openCreateFood(from) {
   push({
-    key: 'newfood', meal: from.meal, date: from.date,
-    draft: { name: from.q || '', brand: '', unit: 'g', kcal: '', p: '', c: '', f: '', portionLabel: '', portionGrams: '' },
+    key: 'newfood', meal: from.meal, date: from.date, barcode: from.barcode || null,
+    draft: { name: from.q || '', brand: '', unit: 'g', kcal: '', p: '', c: '', f: '', portionLabel: '', portionGrams: '', packGrams: '' },
     render: createFoodHTML, mount: mountCreateFood,
   });
 }
@@ -1035,7 +1531,8 @@ function createFoodHTML(scr) {
       </div>
       <p class="hint">Sans calories saisies, elles sont calculées à partir des macros.</p>
       <div class="sec-head"><h3>Portion habituelle</h3></div>
-      <div class="card form">${f('portionLabel', 'Nom', 'placeholder="Ex. : 1 tranche"')}${f('portionGrams', 'Quantité', 'inputmode="decimal" placeholder="Facultatif"', u)}</div>
+      <div class="card form">${f('portionLabel', 'Nom', 'placeholder="Ex. : 1 tranche"')}${f('portionGrams', 'Quantité', 'inputmode="decimal" placeholder="Facultatif"', u)}${f('packGrams', 'Paquet entier', 'inputmode="decimal" placeholder="Facultatif"', u)}</div>
+      ${scr.barcode ? `<p class="hint">Code-barres ${esc(scr.barcode)} : il sera reconnu au prochain scan.</p>` : ''}
     </div>
     <footer class="scr-foot"><button class="btn primary block lg" data-action="nf-save">Enregistrer l’aliment</button></footer>`;
 }
@@ -1063,6 +1560,8 @@ async function saveCreateFood(scr) {
     source: 'custom', name: d.name.trim(), brand: d.brand.trim(), unit: d.unit,
     kcal: Math.round(kcal), p: parseNum(d.p) || 0, c: parseNum(d.c) || 0, f: parseNum(d.f) || 0,
     portion: pg ? { label: d.portionLabel.trim() || '1 portion', grams: pg } : null,
+    package: parseNum(d.packGrams) ? { label: 'Le paquet', grams: parseNum(d.packGrams) } : null,
+    ...(scr.barcode ? { barcode: scr.barcode } : {}),
   });
   removeTopInstant();
   openQty({ food: f, meal: scr.meal, date: scr.date });
@@ -1070,22 +1569,40 @@ async function saveCreateFood(scr) {
 
 // ---------- Objectifs
 function openGoals() { push({ key: 'goals', render: goalsHTML }); }
+function goalSourceText(tg) {
+  if (tg.manual) return 'Calories fixées à la main';
+  if (tg.grams) return 'Calculé depuis tes macros en grammes';
+  return `Objectif calculé sur ${fmtNum(Math.round(tg.weight * 10) / 10)} kg`;
+}
 function goalsHTML() {
   const g = store.goals(), tg = nu.targets();
-  const f = (k, label, unit) => `<label class="f-row"><span>${label}</span><input data-goal="${k}" inputmode="decimal" value="${fmtInput(g[k])}"><em>${unit}</em></label>`;
+  const f = (k, label, unit, val = g[k]) => `<label class="f-row"><span>${label}</span><input data-goal="${k}" inputmode="decimal" value="${fmtInput(val == null ? null : Math.round(val * 10) / 10)}"><em>${unit}</em></label>`;
+  const gap = Math.round(tg.macroKcal - tg.kcal);
+  const macros = g.macroMode === 'grams'
+    ? `<div class="card form">${f('proteinG', 'Protéines', 'g', tg.p)}${f('carbsG', 'Glucides', 'g', tg.c)}${f('fatG', 'Lipides', 'g', tg.f)}</div>
+       <p class="hint">Quantités fixes par jour : elles ne changent pas avec tes pesées.</p>`
+    : `<div class="card form">${f('proteinPerKg', 'Protéines', 'g/kg')}${f('carbsPerKg', 'Glucides', 'g/kg')}${f('fatPerKg', 'Lipides', 'g/kg')}</div>
+       <div class="card mt"><div class="card-label">Calculer sur</div>${seg('goal-basis', g.basis, [['current', 'Poids actuel'], ['target', 'Poids cible']], 'small')}</div>
+       <p class="hint">Avec « Poids actuel », tes objectifs augmentent automatiquement à chaque pesée.</p>`;
   return `${head('Objectifs', 'Nutrition')}
     <div class="scr-body">
       <div class="card goal-res"><small>Ton objectif quotidien</small><b>${fmtInt(tg.kcal)} kcal</b>
         <div class="gr-macros">${Object.entries(MACRO).map(([k, [l, c]]) => `<span style="--mc:${c}"><i></i>${l} <b>${r0(tg[k])} g</b></span>`).join('')}</div>
-        <small class="muted">Calculé sur ${fmtNum(Math.round(tg.weight * 10) / 10)} kg (${g.basis === 'target' ? 'poids cible' : 'poids actuel'})</small></div>
+        <small class="muted">${goalSourceText(tg)}${!tg.grams ? ` (${g.basis === 'target' ? 'poids cible' : 'poids actuel'})` : ''}</small>
+        ${tg.manual && Math.abs(gap) >= 20 ? `<p class="gap-note">Tes macros font <b>${fmtInt(tg.macroKcal)} kcal</b>, soit ${gap > 0 ? '+' : '−'}${fmtInt(Math.abs(gap))} kcal par rapport à ton objectif.</p>` : ''}
+      </div>
       <div class="sec-head mt"><h3>Poids</h3></div>
       <div class="card form">${f('startWeight', 'Poids de départ', 'kg')}
         <div class="f-row"><span>Poids actuel</span><button class="link" data-action="nut-weigh">${fmtNum(nu.currentWeight())} kg ${ICON.edit}</button></div>
         ${f('targetWeight', 'Poids cible', 'kg')}</div>
-      <div class="sec-head mt"><h3>Macros par kg de poids de corps</h3></div>
-      <div class="card form">${f('proteinPerKg', 'Protéines', 'g/kg')}${f('carbsPerKg', 'Glucides', 'g/kg')}${f('fatPerKg', 'Lipides', 'g/kg')}</div>
-      <div class="card mt"><div class="card-label">Calculer sur</div>${seg('goal-basis', g.basis, [['current', 'Poids actuel'], ['target', 'Poids cible']], 'small')}</div>
-      <p class="hint">Avec « Poids actuel », tes objectifs augmentent automatiquement à chaque pesée. Les calories viennent des macros : 4 kcal par gramme de protéines ou de glucides, 9 kcal par gramme de lipides. Si ton poids ne bouge pas pendant 2 semaines, monte les glucides par pas de 0,5 g/kg.</p>
+      <div class="sec-head mt"><h3>Macros</h3>${seg('goal-macromode', g.macroMode, [['perkg', 'g/kg'], ['grams', 'Grammes']], 'small inline')}</div>
+      ${macros}
+      <div class="sec-head mt"><h3>Calories</h3>${seg('goal-kcalmode', g.kcalMode, [['auto', 'Calculées'], ['manual', 'Manuel']], 'small inline')}</div>
+      ${g.kcalMode === 'manual'
+        ? `<div class="card form">${f('kcalManual', 'Objectif', 'kcal', tg.kcal)}</div><p class="hint">C’est ce chiffre qui sert d’objectif dans l’anneau. Tes macros gardent leurs propres objectifs.</p>`
+        : `<p class="hint">Calculées depuis tes macros : 4 kcal par gramme de protéines ou de glucides, 9 kcal par gramme de lipides (${fmtInt(tg.macroKcal)} kcal actuellement).</p>`}
+      <div class="sec-head mt"><h3>Rappels</h3></div>
+      <div class="card list"><button class="list-row" data-action="open-reminders"><span class="lr-ic">${ICON.bell}</span><span class="lr-main"><b>Rappels de repas</b><small>${rem.get().enabled ? 'Activés' : 'Désactivés'}</small></span>${ICON.chevronR}</button></div>
     </div>`;
 }
 async function saveGoalField(t) {
@@ -1247,7 +1764,8 @@ function profileHTML() {
         <span class="dot" style="background:${pr.color}"></span><span class="lr-main"><b>${esc(pr.name)}</b><small>${pr.items.length} exercices</small></span>${ICON.chevronR}</button>`).join('')}</div>
     </section>
     <section class="section"><div class="sec-head"><h3>Nutrition</h3></div>
-      <div class="card list"><button class="list-row" data-action="nut-goals"><span class="lr-ic">${ICON.sliders}</span><span class="lr-main"><b>Objectifs nutrition</b><small>${fmtInt(nu.targets().kcal)} kcal · ${fmtNum(store.goals().startWeight)} → ${fmtNum(store.goals().targetWeight)} kg</small></span>${ICON.chevronR}</button></div>
+      <div class="card list"><button class="list-row" data-action="nut-goals"><span class="lr-ic">${ICON.sliders}</span><span class="lr-main"><b>Objectifs nutrition</b><small>${fmtInt(nu.targets().kcal)} kcal · ${fmtNum(store.goals().startWeight)} → ${fmtNum(store.goals().targetWeight)} kg</small></span>${ICON.chevronR}</button>
+        <button class="list-row" data-action="open-reminders"><span class="lr-ic">${ICON.bell}</span><span class="lr-main"><b>Rappels de repas</b><small>${rem.get().enabled ? 'Activés' : 'Désactivés'}</small></span>${ICON.chevronR}</button></div>
     </section>
     <section class="section"><div class="sec-head"><h3>Synchronisation</h3></div>
       <div class="card list"><button class="list-row" data-action="open-sync"><span class="lr-ic">${ICON.cloud}</span><span class="lr-main"><b>iPhone et ordinateur</b><small id="sync-status">${esc(syncStatusText())}</small></span>${ICON.chevronR}</button></div>
@@ -1259,7 +1777,7 @@ function profileHTML() {
         <button class="list-row" data-action="export-csv"><span class="lr-ic">${ICON.table}</span><span class="lr-main"><b>Exporter en tableur</b><small>Toutes les séries · fichier .csv (Excel, Numbers)</small></span>${ICON.chevronR}</button>
         <button class="list-row" data-action="import-json"><span class="lr-ic">${ICON.upload}</span><span class="lr-main"><b>Restaurer une sauvegarde</b><small>Fusionne sans rien écraser</small></span>${ICON.chevronR}</button>
       </div>
-      <p class="hint center">Forge 1.2 · tes données restent sur ton appareil</p>
+      <p class="hint center">Forge 1.4 · tes données restent sur ton appareil</p>
     </section>`;
 }
 
@@ -1363,33 +1881,10 @@ async function programAction(action, i) {
     ex.name = r.text;
     await store.saveExercise(ex);
   } else if (action === 'pe-add') {
-    const mode = await sheet({
-      title: 'Ajouter un exercice',
-      actions: [
-        { label: 'Créer un nouvel exercice', value: 'new', style: 'primary' },
-        { label: 'Choisir un exercice existant', value: 'pick' },
-        { label: 'Annuler', value: null, style: 'cancel' },
-      ],
-    });
-    let exId = null;
-    if (mode === 'new') {
-      const r = await sheet({
-        title: 'Nouvel exercice', input: { placeholder: 'Ex. : Dips lestés' },
-        actions: [{ label: 'Ajouter', value: 'ok', style: 'primary' }, { label: 'Annuler', value: null, style: 'cancel' }],
-      });
-      if (!r || !r.text) return;
-      exId = (await store.createExercise(r.text)).id;
-    } else if (mode === 'pick') {
-      const inProg = new Set(p.items.map(x => x.exerciseId));
-      const list = store.exercises().filter(e => !inProg.has(e.id));
-      if (!list.length) return toast('Tous les exercices sont déjà dans ce programme');
-      exId = await sheet({
-        title: 'Choisir un exercice',
-        actions: [...list.map(e => ({ label: e.name, value: e.id })), { label: 'Annuler', value: null, style: 'cancel' }],
-      });
-      if (!exId) return;
-    } else return;
-    p.items.push({ exerciseId: exId, sets: 3, repMin: 8, repMax: 12 });
+    const exId = await chooseExercise(new Set(p.items.map(x => x.exerciseId)));
+    if (!exId) return;
+    const d = exerciseDefaults(exId);
+    p.items.push({ exerciseId: exId, sets: d.sets, repMin: d.repMin, repMax: d.repMax });
   } else if (action === 'pe-delete-program') {
     const v = await sheet({
       title: `Supprimer le programme ${p.name} ?`,
@@ -1483,6 +1978,9 @@ const ACTIONS = {
   'open-exercise': el => openExercise(el.dataset.id),
   back: () => pop(),
   'logger-close': () => closeLogger(top()),
+  'logger-pause': () => togglePause(top()),
+  'ex-add': () => addExerciseToSession(top()),
+  'ex-menu': el => exerciseMenu(top(), +el.dataset.ex),
   'logger-finish': () => finishSession(top()),
   'logger-save': () => saveEdit(top()),
   'set-check': el => toggleSet(top(), +el.dataset.ex, +el.dataset.set),
@@ -1546,7 +2044,26 @@ const ACTIONS = {
     renderTab(false);
     toast(`${src.length} aliment${src.length > 1 ? 's' : ''} copié${src.length > 1 ? 's' : ''}`);
   },
-  'nut-entry': el => { const l = store.data.logs.get(el.dataset.id); openQty({ food: entryFood(l), meal: l.meal, date: l.date, entry: l }); },
+  'nut-entry': el => {
+    const l = store.data.logs.get(el.dataset.id);
+    if (l.quick) return openQuick({ meal: l.meal, date: l.date, entry: l });
+    openQty({ food: entryFood(l), meal: l.meal, date: l.date, entry: l });
+  },
+  'nut-scan': () => openScanner(top()),
+  'nut-phrase': () => openPhrase(top()),
+  'nut-quick': () => { const af = top(); openQuick({ meal: af.meal, date: af.date }); },
+  'scan-photo': () => scanFromPhoto(top()),
+  'scan-type': () => typeBarcode(top()),
+  'quick-save': () => saveQuick(top()),
+  'qk-meal': el => { const scr = top(); scr.meal = el.dataset.v; drawScreen(scr); },
+  'ph-parse': () => parsePhraseNow(top()),
+  'ph-change': el => phraseChange(top(), +el.dataset.i),
+  'ph-search': el => phraseSearch(top(), +el.dataset.i),
+  'ph-remove': el => { const scr = top(); scr.items.splice(+el.dataset.i, 1); drawScreen(scr); },
+  'ph-add': () => phraseAdd(top()),
+  'fav-save': el => saveMealAsFavorite(el.dataset.meal),
+  'fav-add': el => addFavoriteToMeal(top(), el.dataset.id),
+  'fav-menu': el => favoriteMenu(el.dataset.id),
   'nut-pick': el => { const af = top(); const f = findFood(el.dataset.id); if (f) openQty({ food: f, meal: af.meal, date: af.date }); },
   'nut-online': () => searchOnline(top()),
   'nut-create': () => openCreateFood(top()),
@@ -1559,6 +2076,25 @@ const ACTIONS = {
   'nf-unit': el => { const scr = top(); scr.draft.unit = el.dataset.v; drawScreen(scr); },
   'nf-save': () => saveCreateFood(top()),
   'goal-basis': async el => { await store.saveGoals({ ...store.goals(), basis: el.dataset.v }); refreshAll(); },
+  'goal-macromode': async el => {
+    const g = store.goals(), v = el.dataset.v;
+    if (v === g.macroMode) return;
+    const upd = { ...g, macroMode: v };
+    if (v === 'grams') { // on part des valeurs actuelles pour ne rien changer d'un coup
+      const k = nu.perKgTargets(g);
+      upd.proteinG = Math.round(k.p); upd.carbsG = Math.round(k.c); upd.fatG = Math.round(k.f);
+    }
+    await store.saveGoals(upd);
+    refreshAll();
+  },
+  'goal-kcalmode': async el => {
+    const g = store.goals(), v = el.dataset.v;
+    if (v === g.kcalMode) return;
+    const upd = { ...g, kcalMode: v };
+    if (v === 'manual' && !(g.kcalManual > 0)) upd.kcalManual = Math.round(nu.targets().macroKcal);
+    await store.saveGoals(upd);
+    refreshAll();
+  },
   'open-sync': openSync,
   'sync-save-server': async () => {
     const scr = top(), url = scr.draft.url.trim(), key = scr.draft.key.trim();
@@ -1586,6 +2122,11 @@ const ACTIONS = {
     await sync.signOut();
     refreshAll();
   },
+  'open-reminders': openReminders,
+  'rem-enable': el => remindersAction('rem-enable', el),
+  'rem-disable': el => remindersAction('rem-disable', el),
+  'rem-test': el => remindersAction('rem-test', el),
+  'rem-toggle': el => remindersAction('rem-toggle', el),
   'export-json': exportJSON,
   'export-csv': exportCSV,
   'import-json': importJSON,
@@ -1605,6 +2146,7 @@ document.addEventListener('change', e => {
   else if (t.dataset.profile) saveProfileField(t);
   else if (t.dataset.pe) programField(t);
   else if (t.dataset.goal) saveGoalField(t);
+  else if (t.dataset.remTime) rem.setMeal(t.dataset.remTime, { time: t.value }).catch(e => toast(e.message));
 });
 
 // Touche "OK" du clavier : ferme le clavier
@@ -1631,6 +2173,18 @@ async function boot() {
       if (el) el.textContent = syncStatusText();
     });
   } catch (e) { console.error(e); }
+  try { await rem.load(); } catch (e) { console.error(e); }
+  if (location.hash === '#nutrition') { ui.tab = 'nutrition'; history.replaceState(null, '', location.pathname); }
+  window.addEventListener('hashchange', () => {
+    if (location.hash !== '#nutrition') return;
+    history.replaceState(null, '', location.pathname);
+    while (ui.stack.length) removeTopInstant();
+    ui.nutDate = null;
+    go('nutrition');
+  });
+  navigator.serviceWorker?.addEventListener('message', e => {
+    if (e.data?.type === 'open' && String(e.data.url).includes('#nutrition')) { ui.nutDate = null; go('nutrition'); }
+  });
   // Demande au navigateur de ne jamais effacer automatiquement les données
   try { await navigator.storage?.persist?.(); } catch { /* rien */ }
   renderTabbar();
@@ -1641,5 +2195,5 @@ async function boot() {
   }
 }
 
-window.__forge = { store, st, nu, sync }; // utile pour le débogage
+window.__forge = { store, st, nu, sync, rem }; // utile pour le débogage
 boot();

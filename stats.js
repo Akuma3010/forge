@@ -8,7 +8,13 @@ export const setVol = s => (s.weight || 0) * (s.reps || 0);
 export const sessionVolume = sess =>
   sess.entries.reduce((a, en) => a + doneSetsOf(en).reduce((b, s) => b + setVol(s), 0), 0);
 export const sessionSets = sess => sess.entries.reduce((a, en) => a + doneSetsOf(en).length, 0);
-export const sessionDuration = s => (s.endedAt ? new Date(s.endedAt) - new Date(s.startedAt) : 0);
+// Durée effective : le temps passé en pause n'est pas compté
+export function elapsedMs(s, now = Date.now()) {
+  const end = s.endedAt ? new Date(s.endedAt).getTime() : now;
+  const openPause = s.pausedAt && !s.endedAt ? now - new Date(s.pausedAt).getTime() : 0;
+  return Math.max(0, end - new Date(s.startedAt).getTime() - (s.pausedMs || 0) - openPause);
+}
+export const sessionDuration = s => (s.endedAt ? elapsedMs(s) : 0);
 
 export function totals() {
   const ds = store.doneSessions();
